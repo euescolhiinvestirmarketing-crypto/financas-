@@ -1,0 +1,1022 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1.0,viewport-fit=cover"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
+<meta name="apple-mobile-web-app-title" content="Finanças"/>
+<meta name="theme-color" content="#07090f"/>
+<title>💰 Controle Financeiro</title>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useCallback, useRef } = React;
+
+const MN = ["Janeiro","Fevereiro","Março","Abril","Maio","Junho",
+            "Julho","Agosto","Setembro","Outubro","Novembro","Dezembro"];
+const DD = [31,28,31,30,31,30,31,31,30,31,30,31];
+const CATS = ["🍽️ Alimentação","🏠 Moradia","🚗 Transporte","💊 Saúde",
+              "🎭 Lazer","👗 Vestuário","📚 Educação","💻 Tecnologia","🎁 Outros"];
+const CARD_COLORS = ["#3b82f6","#8b5cf6","#ec4899","#f97316","#22c55e","#06b6d4"];
+const NOW  = new Date();
+const CUR_MI = NOW.getMonth();
+const CUR_D  = NOW.getDate();
+const CUR_Y  = NOW.getFullYear();
+
+// ── Default state ─────────────────────────────────────────────────────────
+function defState() {
+  return {
+    months: MN.map((name,i) => ({
+      name, receita:5000, gastos_fixos:2000, dias:DD[i], lancs:{}, meta_economia:500,
+    })),
+    recorrentes: [],
+    cards: [],        // [{id,nome,limite,fechamento,vencimento,cor,lancs:[{id,desc,valor,parcelas,cat,mes_inicio,ano_inicio}]}]
+    alertPct: 85,
+    alertFatura: 3,   // days before closing
+    reminder: { ativo:false, hora:"20:00" },
+    lastReminderDay: null,
+  };
+}
+
+// ── Storage ───────────────────────────────────────────────────────────────
+function loadS() {
+  try { const r=localStorage.getItem("fin-v3"); if(r) return JSON.parse(r); } catch(_){}
+  try { const r=localStorage.getItem("fin-v2"); if(r){ const s=JSON.parse(r); s.cards=s.cards||[]; s.alertFatura=3; return s; } } catch(_){}
+  return defState();
+}
+function saveS(s) { try { localStorage.setItem("fin-v3",JSON.stringify(s)); } catch(_){} }
+
+// ── Math ──────────────────────────────────────────────────────────────────
+function dayTotal(S,mi,d)  { return (S.months[mi].lancs[d]||[]).reduce((s,l)=>s+Number(l.v||0),0); }
+function accumG(S,mi,u)    { let t=0; for(let d=1;d<=u;d++) t+=dayTotal(S,mi,d); return t; }
+function monthTotal(S,mi)  { return accumG(S,mi,S.months[mi].dias); }
+function dayBudget(S,mi,d) {
+  const m=S.months[mi], disp=m.receita-m.gastos_fixos-m.meta_economia - cardImpact(S,mi);
+  if(d===1) return disp/m.dias;
+  const left=m.dias-d+1;
+  return left<=0?0:(disp-accumG(S,mi,d-1))/left;
+}
+function weekOf(d) { return Math.ceil(d/7); }
+function weekRange(w) { return {start:(w-1)*7+1, end:Math.min(w*7,31)}; }
+
+// Card helpers
+function cardLancParcela(lanc, targetMi, targetY) {
+  // Returns amount due in targetMi/targetY for this lanc
+  for(let p=0;p<lanc.parcelas;p++){
+    let mi = lanc.mes_inicio + p;
+    let y  = lanc.ano_inicio + Math.floor(mi/12);
+    mi = mi % 12;
+    if(mi===targetMi && y===targetY) return lanc.valor/lanc.parcelas;
+  }
+  return 0;
+}
+function cardFatura(S, cardId, mi, y) {
+  const card = S.cards.find(c=>c.id===cardId);
+  if(!card) return 0;
+  return (card.lancs||[]).reduce((s,l)=>s+cardLancParcela(l,mi,y),0);
+}
+function cardImpact(S, mi) {
+  // Total card bills due in this month (vencimento month = mi)
+  return S.cards.reduce((total,card)=>{
+    // Bill that closes in mi and is paid on vencimento
+    // We attribute to the month where payment falls
+    return total + cardFatura(S,card.id,mi,CUR_Y);
+  },0);
+}
+function cardUsado(S, cardId) {
+  // Sum of all future/open installments
+  const card=S.cards.find(c=>c.id===cardId); if(!card) return 0;
+  const now_mi=CUR_MI, now_y=CUR_Y;
+  return (card.lancs||[]).reduce((s,l)=>{
+    let remaining=0;
+    for(let p=0;p<l.parcelas;p++){
+      let mi=l.mes_inicio+p, y=l.ano_inicio+Math.floor(mi/12); mi=mi%12;
+      if(y>now_y||(y===now_y&&mi>=now_mi)) remaining+=l.valor/l.parcelas;
+    }
+    return s+remaining;
+  },0);
+}
+function cardFaturaAtual(S, cardId) {
+  return cardFatura(S,cardId,CUR_MI,CUR_Y);
+}
+function cardProxFaturas(S, cardId, count=4) {
+  const result=[];
+  for(let i=0;i<count;i++){
+    let mi=CUR_MI+i, y=CUR_Y+Math.floor(mi/12); mi=mi%12;
+    result.push({mi,y,label:MN[mi]+(y!==CUR_Y?` ${y}`:""),valor:cardFatura(S,cardId,mi,y)});
+  }
+  return result;
+}
+function daysUntilClosing(card) {
+  if(!card) return null;
+  const today=CUR_D, fech=card.fechamento;
+  if(fech>today) return fech-today;
+  const daysInMonth=DD[CUR_MI];
+  return (daysInMonth-today)+fech;
+}
+
+// ── Format ────────────────────────────────────────────────────────────────
+function R(v,short=false){
+  const abs=Math.abs(v||0);
+  if(short&&abs>=1000) return (v<0?"-":"")+"R$ "+(abs/1000).toFixed(1)+"k";
+  return (v<0?"-":"")+"R$ "+abs.toLocaleString("pt-BR",{minimumFractionDigits:2,maximumFractionDigits:2});
+}
+function pCol(p){return p>100?"#ef4444":p>85?"#f97316":p>60?"#eab308":"#22c55e";}
+function tagCls(t){return t==="Fixo"?"tf":t==="Variável"?"tv":"tm";}
+
+function parseCSV(text){
+  const lines=text.trim().split(/\r?\n/).filter(Boolean);
+  if(lines.length<2) return [];
+  const header=lines[0].split(/[,;]/).map(h=>h.replace(/"/g,"").trim().toLowerCase());
+  const results=[];
+  for(let i=1;i<lines.length;i++){
+    const cols=lines[i].split(/[,;]/).map(c=>c.replace(/"/g,"").trim());
+    const row={};header.forEach((h,j)=>row[h]=cols[j]||"");
+    const dateKey=header.find(h=>h.includes("data")||h.includes("date"));
+    const descKey=header.find(h=>h.includes("descri")||h.includes("hist")||h.includes("memo"));
+    const valKey=header.find(h=>h.includes("valor")||h.includes("value")||h.includes("debito"));
+    const date=row[dateKey]||"";
+    const desc=row[descKey]||row[header[1]]||"Importado";
+    const rawV=(row[valKey]||"").replace(/[R$\s]/g,"").replace(",",".");
+    const val=Math.abs(parseFloat(rawV));
+    if(!val||isNaN(val)) continue;
+    const dm=date.match(/(\d{1,2})[\/\-.]/);
+    const day=dm?parseInt(dm[1]):CUR_D;
+    results.push({d:desc,v:val,c:"🎁 Outros",t:"Variável",day:Math.min(Math.max(day,1),31)});
+  }
+  return results;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+export default function App() {
+  const [S,_setS]           = useState(null);
+  const [page,setPage]      = useState("hoje");
+  const [selMes,setSelMes]  = useState(CUR_MI);
+  const [selCfg,setSelCfg]  = useState(CUR_MI);
+  const [openDay,setOpenDay]= useState(null);
+  const [modal,setModal]    = useState(null);
+  const [form,setForm]      = useState({d:"",v:"",c:"🍽️ Alimentação",t:"Variável"});
+  const [formDay,setFormDay]= useState(CUR_D);
+  const [toast,setToast]    = useState(null);
+  const [csvPreview,setCsvPreview]  = useState([]);
+  const [csvMi,setCsvMi]    = useState(CUR_MI);
+  const [recModal,setRecModal]      = useState(false);
+  const [recForm,setRecForm]= useState({nome:"",valor:"",cat:"🏠 Moradia",freq:"Mensal",dia:1,ativo:true});
+  const [weekModal,setWeekModal]    = useState(null);
+  const [activeTab,setActiveTab]    = useState("meses");
+  // Card state
+  const [selCard,setSelCard]        = useState(null);  // card id
+  const [cardModal,setCardModal]    = useState(false); // new card form
+  const [cardForm,setCardForm]      = useState({nome:"",limite:5000,fechamento:20,vencimento:27,cor:"#3b82f6"});
+  const [lancModal,setLancModal]    = useState(false); // new card lancamento
+  const [lancForm,setLancForm]      = useState({desc:"",valor:"",parcelas:1,cat:"🍽️ Alimentação",mes_inicio:CUR_MI,ano_inicio:CUR_Y});
+  const fileRef = useRef();
+
+  useEffect(()=>{ const s=loadS(); _setS(s); if(s.cards?.length) setSelCard(s.cards[0].id); },[]);
+
+  const setS=useCallback((fn)=>{
+    _setS(prev=>{
+      const next=typeof fn==="function"?fn(prev):fn;
+      saveS(next); return next;
+    });
+  },[]);
+
+  // Auto-apply monthly recorrentes
+  useEffect(()=>{
+    if(!S) return;
+    S.recorrentes.filter(r=>r.ativo&&r.freq==="Mensal").forEach(r=>{
+      const day=Math.min(r.dia,S.months[CUR_MI].dias);
+      if(!(S.months[CUR_MI].lancs[day]||[]).some(l=>l._rec===r.id)){
+        setS(prev=>{
+          const next=JSON.parse(JSON.stringify(prev));
+          if(!next.months[CUR_MI].lancs[day]) next.months[CUR_MI].lancs[day]=[];
+          next.months[CUR_MI].lancs[day].push({d:r.nome,v:r.valor,c:r.cat,t:"Fixo",_rec:r.id});
+          return next;
+        });
+      }
+    });
+  // eslint-disable-next-line
+  },[S===null]);
+
+  // Reminder
+  useEffect(()=>{
+    if(!S?.reminder?.ativo) return;
+    const chk=setInterval(()=>{
+      const n=new Date(),[hh,mm]=(S.reminder.hora||"20:00").split(":").map(Number);
+      if(n.getHours()===hh&&n.getMinutes()===mm&&S.lastReminderDay!==n.toDateString()){
+        showToast("⏰ Lembre de lançar seus gastos de hoje!");
+        setS(p=>({...p,lastReminderDay:n.toDateString()}));
+      }
+    },30000);
+    return ()=>clearInterval(chk);
+  },[S]);
+
+  function showToast(msg){ setToast(msg); setTimeout(()=>setToast(null),3000); }
+
+  if(!S) return(
+    <div style={{display:"flex",alignItems:"center",justifyContent:"center",height:"100vh",background:"#07090f",color:"#60a5fa",fontSize:14,gap:8}}>
+      <span style={{animation:"spin 1s linear infinite",display:"inline-block"}}>⟳</span>Carregando...
+      <style>{`@keyframes spin{to{transform:rotate(360deg)}}`}</style>
+    </div>
+  );
+
+  // ── Derived ───────────────────────────────────────────────────────────────
+  const mh=S.months[CUR_MI];
+  const disp_h=mh.receita-mh.gastos_fixos-mh.meta_economia-cardImpact(S,CUR_MI);
+  const bud_h=dayBudget(S,CUR_MI,CUR_D);
+  const gasto_h=dayTotal(S,CUR_MI,CUR_D);
+  const saldo_h=bud_h-gasto_h;
+  const pct_h=bud_h>0?(gasto_h/bud_h)*100:0;
+  const mesG_h=monthTotal(S,CUR_MI);
+  const mesS_h=disp_h-mesG_h;
+  const metaP=mh.meta_economia>0?Math.min((mesS_h/mh.meta_economia)*100,100):0;
+  const curWeek=weekOf(CUR_D);
+
+  function weekSummary(mi,week){
+    const {start,end}=weekRange(week); let total=0,bycat={};
+    for(let d=start;d<=Math.min(end,S.months[mi].dias);d++)
+      (S.months[mi].lancs[d]||[]).forEach(l=>{total+=Number(l.v||0);bycat[l.c]=(bycat[l.c]||0)+Number(l.v||0);});
+    return {total,bycat,start,end};
+  }
+  const ws=weekSummary(CUR_MI,curWeek);
+  const weekBudget=(disp_h/mh.dias)*7;
+  const weekPct=weekBudget>0?(ws.total/weekBudget)*100:0;
+
+  // ── Actions ───────────────────────────────────────────────────────────────
+  function addLanc(){
+    if(!form.d.trim()||!form.v||Number(form.v)<=0){showToast("⚠️ Preencha descrição e valor");return;}
+    const mi=modal?.mi??CUR_MI;
+    setS(prev=>{
+      const next=JSON.parse(JSON.stringify(prev));
+      if(!next.months[mi].lancs[formDay]) next.months[mi].lancs[formDay]=[];
+      next.months[mi].lancs[formDay].push({d:form.d.trim(),v:Number(form.v),c:form.c,t:form.t});
+      return next;
+    });
+    showToast("✅ Gasto adicionado!");
+    setModal(null); setForm({d:"",v:"",c:"🍽️ Alimentação",t:"Variável"});
+  }
+  function delLanc(mi,day,idx){
+    setS(prev=>{const next=JSON.parse(JSON.stringify(prev));next.months[mi].lancs[day].splice(idx,1);return next;});
+    showToast("🗑️ Removido");
+  }
+  function openModalDay(day,mi){setFormDay(day);setModal({day,mi});setForm({d:"",v:"",c:"🍽️ Alimentação",t:"Variável"});}
+
+  function saveCard(){
+    if(!cardForm.nome){showToast("⚠️ Informe o nome do cartão");return;}
+    const id=Date.now();
+    setS(prev=>{
+      const next=JSON.parse(JSON.stringify(prev));
+      next.cards.push({...cardForm,id,limite:Number(cardForm.limite),fechamento:Number(cardForm.fechamento),vencimento:Number(cardForm.vencimento),lancs:[]});
+      return next;
+    });
+    setSelCard(id); setCardModal(false);
+    setCardForm({nome:"",limite:5000,fechamento:20,vencimento:27,cor:"#3b82f6"});
+    showToast("💳 Cartão adicionado!");
+  }
+  function delCard(id){
+    setS(prev=>({...prev,cards:prev.cards.filter(c=>c.id!==id)}));
+    setSelCard(S.cards.find(c=>c.id!==id)?.id||null);
+    showToast("🗑️ Cartão removido");
+  }
+  function addCardLanc(){
+    if(!lancForm.desc||!lancForm.valor||Number(lancForm.valor)<=0){showToast("⚠️ Preencha descrição e valor");return;}
+    setS(prev=>{
+      const next=JSON.parse(JSON.stringify(prev));
+      const card=next.cards.find(c=>c.id===selCard);
+      if(!card) return next;
+      card.lancs.push({
+        id:Date.now(), desc:lancForm.desc, valor:Number(lancForm.valor),
+        parcelas:Number(lancForm.parcelas)||1, cat:lancForm.cat,
+        mes_inicio:Number(lancForm.mes_inicio), ano_inicio:Number(lancForm.ano_inicio),
+      });
+      return next;
+    });
+    setLancModal(false);
+    setLancForm({desc:"",valor:"",parcelas:1,cat:"🍽️ Alimentação",mes_inicio:CUR_MI,ano_inicio:CUR_Y});
+    showToast("✅ Lançamento adicionado!");
+  }
+  function delCardLanc(cardId,lancId){
+    setS(prev=>{
+      const next=JSON.parse(JSON.stringify(prev));
+      const card=next.cards.find(c=>c.id===cardId);
+      if(card) card.lancs=card.lancs.filter(l=>l.id!==lancId);
+      return next;
+    });
+    showToast("🗑️ Lançamento removido");
+  }
+
+  function saveRec(){
+    if(!recForm.nome||!recForm.valor){showToast("⚠️ Preencha nome e valor");return;}
+    setS(prev=>{const next=JSON.parse(JSON.stringify(prev));next.recorrentes.push({...recForm,id:Date.now(),valor:Number(recForm.valor)});return next;});
+    setRecModal(false); setRecForm({nome:"",valor:"",cat:"🏠 Moradia",freq:"Mensal",dia:1,ativo:true});
+    showToast("🔁 Recorrente salvo!");
+  }
+  function toggleRec(id){setS(prev=>{const next=JSON.parse(JSON.stringify(prev));const r=next.recorrentes.find(x=>x.id===id);if(r)r.ativo=!r.ativo;return next;});}
+  function delRec(id){setS(prev=>({...prev,recorrentes:prev.recorrentes.filter(x=>x.id!==id)}));}
+  function applyRec(rec){
+    const day=Math.min(rec.dia,S.months[CUR_MI].dias);
+    setS(prev=>{const next=JSON.parse(JSON.stringify(prev));if(!next.months[CUR_MI].lancs[day])next.months[CUR_MI].lancs[day]=[];next.months[CUR_MI].lancs[day].push({d:rec.nome,v:rec.valor,c:rec.cat,t:"Fixo",_rec:rec.id});return next;});
+    showToast(`✅ ${rec.nome} lançado!`);
+  }
+  function handleCSV(e){
+    const f=e.target.files[0];if(!f)return;
+    const r=new FileReader();r.onload=ev=>{const rows=parseCSV(ev.target.result);if(!rows.length){showToast("❌ Nenhum dado");return;}setCsvPreview(rows);};r.readAsText(f);
+  }
+  function importCSV(){
+    setS(prev=>{const next=JSON.parse(JSON.stringify(prev));csvPreview.forEach(row=>{const day=Math.min(Math.max(row.day,1),next.months[csvMi].dias);if(!next.months[csvMi].lancs[day])next.months[csvMi].lancs[day]=[];next.months[csvMi].lancs[day].push({d:row.d,v:row.v,c:row.c,t:row.t});});return next;});
+    showToast(`✅ ${csvPreview.length} importados!`); setCsvPreview([]);
+  }
+  function updateCfg(key,val){
+    setS(prev=>{
+      const next=JSON.parse(JSON.stringify(prev));
+      if(key==="alertPct") next.alertPct=Number(val)||85;
+      else if(key==="alertFatura") next.alertFatura=Number(val)||3;
+      else if(key==="reminder_ativo") next.reminder={...next.reminder,ativo:val};
+      else if(key==="reminder_hora") next.reminder={...next.reminder,hora:val};
+      else next.months[selCfg][key]=Number(val)||0;
+      return next;
+    });
+  }
+
+  // ── CSS + Style system ────────────────────────────────────────────────────
+  const css=`
+    *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+    html,body{height:100%;overflow:hidden}
+    body{font-family:-apple-system,'Helvetica Neue',Arial,sans-serif;background:#07090f;color:#e2e8f4}
+    ::-webkit-scrollbar{width:3px}::-webkit-scrollbar-thumb{background:#ffffff15;border-radius:2px}
+    .tag{display:inline-block;padding:2px 7px;border-radius:20px;font-size:10px;font-weight:700;text-transform:uppercase}
+    .tf{background:rgba(59,130,246,.15);color:#93c5fd}.tv{background:rgba(249,115,22,.15);color:#fdba74}.tm{background:rgba(168,85,247,.15);color:#d8b4fe}
+    input,select{-webkit-appearance:none;appearance:none}
+    input:focus,select:focus{outline:none;border-color:#3b82f6!important;box-shadow:0 0 0 3px rgba(59,130,246,.18)!important}
+    input::placeholder{color:#334155}
+    button:active{opacity:.78;transform:scale(.96)}
+    @keyframes fu{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
+    @keyframes su{from{transform:translateY(100%)}to{transform:translateY(0)}}
+    @keyframes toast_in{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:translateY(0)}}
+    @keyframes spin{to{transform:rotate(360deg)}}
+  `;
+  const V={
+    wrap:{display:"flex",flexDirection:"column",height:"100dvh",background:"#07090f"},
+    scroll:{flex:1,overflowY:"auto",overflowX:"hidden",WebkitOverflowScrolling:"touch"},
+    bnav:{display:"flex",background:"rgba(7,9,15,.97)",borderTop:"1px solid rgba(255,255,255,.06)",flexShrink:0},
+    nb:(on)=>({flex:1,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",padding:"8px 0 6px",gap:2,border:"none",background:"transparent",color:on?"#60a5fa":"#334155",fontSize:9,fontWeight:700,letterSpacing:.3,textTransform:"uppercase",cursor:"pointer",position:"relative",fontFamily:"inherit",transition:"color .15s"}),
+    nbDot:{position:"absolute",top:0,left:"50%",transform:"translateX(-50%)",width:20,height:2,background:"#3b82f6",borderRadius:"0 0 3px 3px"},
+    ph:{padding:"13px 20px 9px",position:"sticky",top:0,zIndex:50,background:"rgba(7,9,15,.95)",backdropFilter:"blur(20px)",WebkitBackdropFilter:"blur(20px)",borderBottom:"1px solid rgba(255,255,255,.06)"},
+    h1:{fontWeight:800,fontSize:20,letterSpacing:"-.5px"},
+    sub:{fontSize:12,color:"#64748b",marginTop:1},
+    card:(mt=12,p=16)=>({margin:`${mt}px 16px 0`,background:"#0d1117",border:"1px solid rgba(255,255,255,.07)",borderRadius:16,padding:p,position:"relative",overflow:"hidden"}),
+    ct:{fontSize:10,fontWeight:700,letterSpacing:"1.5px",textTransform:"uppercase",color:"#334155",marginBottom:10},
+    sg:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,margin:"10px 16px 0"},
+    sc:{background:"#0d1117",border:"1px solid rgba(255,255,255,.07)",borderRadius:12,padding:"12px 14px"},
+    slb:{fontSize:10,fontWeight:700,letterSpacing:1,textTransform:"uppercase",color:"#334155",marginBottom:4},
+    svl:(c)=>({fontWeight:800,fontSize:18,letterSpacing:"-.5px",color:c||"#e2e8f4"}),
+    sht:{fontSize:11,color:"#334155",marginTop:2},
+    hero:{margin:"10px 16px 0",borderRadius:18,padding:"18px 18px 16px",background:"#0d1117",border:"1px solid rgba(59,130,246,.2)",position:"relative",overflow:"hidden"},
+    hbig:(c)=>({fontWeight:800,fontSize:30,letterSpacing:"-1px",lineHeight:1,color:c||"#e2e8f4"}),
+    hlb:{fontSize:10,color:"#64748b",marginBottom:4,textTransform:"uppercase",letterSpacing:1,fontWeight:700},
+    hsub:{fontSize:12,color:"#64748b",marginTop:6},
+    pw:(mt=10)=>({height:6,background:"rgba(255,255,255,.06)",borderRadius:6,overflow:"hidden",marginTop:mt}),
+    pf:(pct,c)=>({height:"100%",borderRadius:6,width:`${Math.min(pct,100)}%`,background:c||pCol(pct),transition:"width .5s cubic-bezier(.4,0,.2,1)"}),
+    al:(t)=>{const m={w:["rgba(249,115,22,.1)","rgba(249,115,22,.25)","#fdba74"],d:["rgba(239,68,68,.1)","rgba(239,68,68,.25)","#fca5a5"],g:["rgba(34,197,94,.08)","rgba(34,197,94,.2)","#86efac"],i:["rgba(59,130,246,.1)","rgba(59,130,246,.25)","#93c5fd"]};const[bg,bd,col]=m[t]||m.i;return{margin:"9px 16px 0",padding:"10px 14px",borderRadius:10,fontSize:12,fontWeight:600,display:"flex",alignItems:"flex-start",gap:7,lineHeight:1.4,background:bg,border:`1px solid ${bd}`,color:col};},
+    ms:{display:"flex",gap:6,overflowX:"auto",padding:"10px 16px 3px",scrollbarWidth:"none"},
+    mc:(on,has)=>({flexShrink:0,padding:"6px 13px",borderRadius:20,border:`1.5px solid ${on?"#3b82f6":has?"rgba(59,130,246,.3)":"rgba(255,255,255,.1)"}`,background:on?"rgba(59,130,246,.12)":"transparent",color:on?"#fff":has?"#60a5fa":"#64748b",fontSize:11,fontWeight:700,cursor:"pointer",fontFamily:"inherit",whiteSpace:"nowrap"}),
+    fi:{background:"rgba(255,255,255,.06)",border:"1.5px solid rgba(255,255,255,.1)",borderRadius:10,padding:"10px 13px",color:"#e2e8f4",fontFamily:"inherit",fontSize:14,width:"100%"},
+    fs:{background:"rgba(255,255,255,.06)",border:"1.5px solid rgba(255,255,255,.1)",borderRadius:10,padding:"10px 13px",color:"#e2e8f4",fontFamily:"inherit",fontSize:14,width:"100%",cursor:"pointer"},
+    fl:{fontSize:10,fontWeight:700,letterSpacing:".8px",textTransform:"uppercase",color:"#334155",marginBottom:4},
+    btn:(bg,full=true)=>({display:"flex",alignItems:"center",justifyContent:"center",gap:5,padding:"11px 18px",border:"none",borderRadius:10,cursor:"pointer",fontFamily:"inherit",fontSize:13,fontWeight:700,width:full?"100%":"auto",background:bg||"#3b82f6",color:"#fff"}),
+    bsm:{padding:"7px 12px",fontSize:12},
+    mov:{position:"fixed",inset:0,background:"rgba(0,0,0,.82)",zIndex:300,display:"flex",alignItems:"flex-end",justifyContent:"center"},
+    mbox:{background:"#111827",border:"1px solid rgba(255,255,255,.1)",borderRadius:"20px 20px 0 0",padding:"18px 18px calc(18px + env(safe-area-inset-bottom,0px))",width:"100%",maxWidth:620,animation:"su .25s cubic-bezier(.4,0,.2,1)",maxHeight:"90dvh",overflowY:"auto"},
+    mh:{width:30,height:3,background:"rgba(255,255,255,.1)",borderRadius:2,margin:"0 auto 14px"},
+    dr:(op)=>({display:"flex",alignItems:"center",gap:10,padding:"9px 16px",cursor:"pointer",borderBottom:"1px solid rgba(255,255,255,.06)",background:op?"rgba(59,130,246,.04)":"transparent",WebkitUserSelect:"none"}),
+    dn:(t)=>({width:33,height:33,borderRadius:"50%",background:t?"#3b82f6":"#161e30",display:"flex",alignItems:"center",justifyContent:"center",fontWeight:800,fontSize:13,flexShrink:0,boxShadow:t?"0 0 10px rgba(59,130,246,.4)":"none",color:"#fff"}),
+    li:{display:"flex",alignItems:"center",gap:9,padding:"8px 11px",background:"#0d1117",border:"1px solid rgba(255,255,255,.06)",borderRadius:10,marginBottom:5},
+    cr:{display:"flex",alignItems:"center",justifyContent:"space-between",gap:10,padding:"12px 14px",background:"#0d1117",border:"1px solid rgba(255,255,255,.06)",borderRadius:10,marginBottom:7},
+    ci:{background:"rgba(255,255,255,.06)",border:"1.5px solid rgba(255,255,255,.1)",borderRadius:8,padding:"7px 11px",color:"#e2e8f4",fontFamily:"inherit",fontSize:14,fontWeight:700,textAlign:"right"},
+  };
+
+  // ── Shared components ─────────────────────────────────────────────────────
+  function MChips({sel,onSel,showHas=true}){return<div style={V.ms}>{MN.map((n,i)=>{const has=showHas&&Object.values(S.months[i].lancs).some(a=>a.length>0);return<button key={i}style={V.mc(i===sel,has)}onClick={()=>onSel(i)}>{n}</button>;})}</div>;}
+  function PBar({pct,c,mt=10}){return<div style={V.pw(mt)}><div style={V.pf(pct,c)}/></div>;}
+  function Stat({lb,vl,ht,c}){return<div style={V.sc}><div style={V.slb}>{lb}</div><div style={V.svl(c)}>{vl}</div>{ht&&<div style={V.sht}>{ht}</div>}</div>;}
+  function LI({item,onDel}){return<div style={V.li}><span style={{fontSize:16,flexShrink:0}}>{item.c.split(" ")[0]}</span><div style={{flex:1,minWidth:0}}><div style={{fontSize:13,fontWeight:600,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{item.d}</div><div style={{fontSize:10,color:"#334155",marginTop:1}}>{item.c}·<span className={`tag ${tagCls(item.t)}`} style={{marginLeft:3}}>{item.t}</span></div></div><span style={{fontWeight:700,fontSize:13,color:"#fdba74",flexShrink:0}}>{R(item.v)}</span><button onClick={onDel}style={{background:"rgba(239,68,68,.13)",border:"none",color:"#fca5a5",borderRadius:6,padding:"3px 7px",cursor:"pointer",fontSize:11,fontFamily:"inherit",flexShrink:0}}>✕</button></div>;}
+
+  // ── PAGE: HOJE ─────────────────────────────────────────────────────────────
+  function PgHoje(){
+    const items=mh.lancs[CUR_D]||[];
+    const thr=S.alertPct||85;
+    const aType=pct_h>=100?"d":pct_h>=thr?"w":gasto_h===0?"g":null;
+    const aMsg=pct_h>=100?`🔴 Limite ultrapassado! Excedeu ${R(Math.abs(saldo_h))}.`
+      :pct_h>=thr?`⚠️ ${pct_h.toFixed(0)}% do orçamento de hoje usado!`
+      :`✅ Sem gastos hoje. Meta: ${R(bud_h)}`;
+    const totalCards=cardImpact(S,CUR_MI);
+    // Fatura alert
+    const alertCards=S.cards.filter(c=>{const d=daysUntilClosing(c);return d!==null&&d<=(S.alertFatura||3);});
+    return<div style={{animation:"fu .2s ease"}}>
+      <div style={V.ph}>
+        <div style={V.h1}>📅 {MN[CUR_MI]}</div>
+        <div style={V.sub}>{NOW.toLocaleDateString("pt-BR",{weekday:"long",day:"numeric",month:"long"})}</div>
+      </div>
+      <div style={V.hero}>
+        <div style={{position:"absolute",top:-8,right:-6,fontSize:72,opacity:.04,pointerEvents:"none"}}>💰</div>
+        <div style={V.hlb}>Saldo de hoje</div>
+        <div style={V.hbig(saldo_h>=0?"#e2e8f4":"#ef4444")}>{R(saldo_h)}</div>
+        <div style={V.hsub}>Orçamento: {R(bud_h)} · Gasto: {R(gasto_h)} ({pct_h.toFixed(0)}%)</div>
+        <PBar pct={pct_h}/>
+      </div>
+      {aType&&<div style={V.al(aType)}>{aMsg}</div>}
+      {alertCards.map(c=>{
+        const d=daysUntilClosing(c);
+        return<div key={c.id} style={V.al("w")}>💳 Fatura <b>{c.nome}</b> fecha em <b>{d} dia{d!==1?"s":""}</b>! {R(cardFaturaAtual(S,c.id))} acumulado.</div>;
+      })}
+      <div style={V.sg}>
+        <Stat lb="Disponível" vl={R(disp_h,true)} ht="já desc. cartões" c="#60a5fa"/>
+        <Stat lb="Meta diária" vl={R(bud_h,true)} ht="início do mês"/>
+        <Stat lb="Gasto no mês" vl={R(mesG_h,true)} ht={`de ${R(disp_h,true)}`} c="#f97316"/>
+        <Stat lb="Saldo do mês" vl={R(mesS_h,true)} ht={mesS_h>=0?"disponível":"estourado"} c={mesS_h>=0?"#22c55e":"#ef4444"}/>
+      </div>
+      {totalCards>0&&<div style={{...V.card(),display:"flex",alignItems:"center",gap:12,padding:"12px 14px"}}>
+        <span style={{fontSize:24,flexShrink:0}}>💳</span>
+        <div style={{flex:1}}>
+          <div style={{fontWeight:700,fontSize:13}}>Faturas deste mês</div>
+          <div style={{fontSize:11,color:"#64748b",marginTop:2}}>{S.cards.filter(c=>cardFaturaAtual(S,c.id)>0).map(c=>`${c.nome}: ${R(cardFaturaAtual(S,c.id),true)}`).join(" · ")}</div>
+        </div>
+        <div style={{fontWeight:800,fontSize:16,color:"#a78bfa",flexShrink:0}}>{R(totalCards,true)}</div>
+      </div>}
+      <div style={{...V.card(),display:"flex",alignItems:"center",gap:14}}>
+        <div style={{width:58,height:58,borderRadius:"50%",background:`conic-gradient(#22c55e ${metaP*3.6}deg,rgba(255,255,255,.06) 0)`,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0}}>
+          <div style={{width:45,height:45,borderRadius:"50%",background:"#0d1117",display:"flex",alignItems:"center",justifyContent:"center"}}>
+            <div style={{fontSize:12,fontWeight:800,color:"#22c55e"}}>{metaP.toFixed(0)}%</div>
+          </div>
+        </div>
+        <div style={{flex:1}}>
+          <div style={{fontWeight:700,fontSize:13,marginBottom:2}}>🎯 Meta de Economia</div>
+          <div style={{fontSize:11,color:"#64748b"}}>Meta: {R(mh.meta_economia)} · Guardado: {R(Math.max(mesS_h,0))}</div>
+          <PBar pct={metaP} c="#22c55e" mt={6}/>
+        </div>
+      </div>
+      <div style={V.card()}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
+          <div style={V.ct}>Semana {curWeek}</div>
+          <button style={{...V.btn("rgba(255,255,255,.07)",false),...V.bsm,color:"#94a3b8"}} onClick={()=>setWeekModal({mi:CUR_MI,week:curWeek})}>Detalhe →</button>
+        </div>
+        <div style={{display:"flex",justifyContent:"space-between",marginBottom:6}}>
+          <div><div style={{fontSize:10,color:"#334155"}}>Gasto</div><div style={{fontWeight:800,fontSize:18,color:weekPct>100?"#ef4444":weekPct>85?"#f97316":"#fdba74"}}>{R(ws.total,true)}</div></div>
+          <div style={{textAlign:"right"}}><div style={{fontSize:10,color:"#334155"}}>Orçamento</div><div style={{fontWeight:700,fontSize:13,color:"#64748b"}}>{R(weekBudget,true)}</div></div>
+        </div>
+        <PBar pct={weekPct}/>
+      </div>
+      <div style={{...V.card(),padding:0}}>
+        <div style={{padding:"13px 16px 9px",display:"flex",alignItems:"center",justifyContent:"space-between"}}>
+          <div style={V.ct}>Gastos de Hoje</div>
+          <button style={{...V.btn(),width:"auto",padding:"7px 13px",fontSize:12}} onClick={()=>openModalDay(CUR_D,CUR_MI)}>+ Adicionar</button>
+        </div>
+        {!items.length?<div style={{textAlign:"center",padding:22,color:"#334155",fontSize:13}}><div style={{fontSize:28,marginBottom:6}}>🧾</div>Nenhum gasto hoje</div>
+          :<>{items.map((l,i)=><div key={i}style={{padding:"0 12px"}}><LI item={l} onDel={()=>delLanc(CUR_MI,CUR_D,i)}/></div>)}
+            <div style={{padding:"9px 14px",borderTop:"1px solid rgba(255,255,255,.06)",display:"flex",justifyContent:"space-between",fontSize:12}}>
+              <span style={{color:"#64748b"}}>Total hoje</span><span style={{fontWeight:700,color:"#fdba74"}}>{R(gasto_h)}</span>
+            </div>
+          </>}
+      </div>
+      <div style={{height:80}}/>
+    </div>;
+  }
+
+  // ── PAGE: MÊS ─────────────────────────────────────────────────────────────
+  function PgMes(){
+    const mi=selMes,mo=S.months[mi];
+    const cimp=cardImpact(S,mi);
+    const disp=mo.receita-mo.gastos_fixos-mo.meta_economia-cimp;
+    const mG=monthTotal(S,mi),mS=disp-mG,pct=disp>0?(mG/disp)*100:0;
+    const maxG=Math.max(...Array.from({length:mo.dias},(_,i)=>dayTotal(S,mi,i+1)),1);
+    return<div style={{animation:"fu .2s ease"}}>
+      <div style={V.ph}><div style={V.h1}>📊 Mês</div><div style={V.sub}>Saldo rolante diário</div></div>
+      <MChips sel={selMes} onSel={mi=>{setSelMes(mi);setOpenDay(null);}}/>
+      <div style={{...V.hero,marginTop:8}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:10}}>
+          <div><div style={V.hlb}>{mo.name}</div><div style={V.hbig(mS>=0?"#e2e8f4":"#ef4444")}>{R(mS,true)}</div><div style={V.hsub}>{R(disp)} disponível · {pct.toFixed(1)}% usado</div></div>
+          <div style={{textAlign:"right",flexShrink:0}}><div style={{fontSize:10,color:"#334155",fontWeight:700,textTransform:"uppercase"}}>Gasto</div><div style={{fontWeight:800,fontSize:19,color:"#f97316"}}>{R(mG,true)}</div>{cimp>0&&<div style={{fontSize:10,color:"#a78bfa",marginTop:2}}>+{R(cimp,true)} cartões</div>}</div>
+        </div>
+        <PBar pct={pct}/>
+      </div>
+      <div style={V.card()}>
+        <div style={V.ct}>Semanas</div>
+        <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:6}}>
+          {[1,2,3,4].map(w=>{
+            const ws2=weekSummary(mi,w);
+            const wb2=((mo.receita-mo.gastos_fixos-mo.meta_economia-cimp)/mo.dias)*7;
+            const wp2=wb2>0?(ws2.total/wb2)*100:0;
+            const isCur=mi===CUR_MI&&w===curWeek;
+            return<div key={w} onClick={()=>setWeekModal({mi,week:w})} style={{background:isCur?"rgba(59,130,246,.08)":"rgba(255,255,255,.03)",border:`1px solid ${isCur?"rgba(59,130,246,.25)":"rgba(255,255,255,.06)"}`,borderRadius:10,padding:"9px 7px",cursor:"pointer",textAlign:"center"}}>
+              <div style={{fontSize:9,fontWeight:700,color:isCur?"#60a5fa":"#334155",marginBottom:3}}>Sem {w}</div>
+              <div style={{fontWeight:800,fontSize:12,color:wp2>100?"#ef4444":wp2>85?"#f97316":"#e2e8f4"}}>{R(ws2.total,true)}</div>
+              <div style={V.pw(3)}><div style={V.pf(wp2)}/></div>
+            </div>;
+          })}
+        </div>
+      </div>
+      <div style={V.card()}>
+        <div style={V.ct}>Gastos por dia</div>
+        <div style={{display:"flex",gap:2,alignItems:"flex-end",height:48,padding:"0 1px"}}>
+          {Array.from({length:mo.dias},(_,i)=>{
+            const d=i+1,g=dayTotal(S,mi,d),b=dayBudget(S,mi,d),ratio=b>0?g/b:0;
+            const h=Math.max((g/maxG)*40,g>0?3:2);
+            const it=d===CUR_D&&mi===CUR_MI;
+            const c=ratio>1?"#ef4444":ratio>.85?"#f97316":it?"#3b82f6":"#22c55e";
+            return<div key={d} style={{flex:1,display:"flex",flexDirection:"column",alignItems:"center",cursor:"pointer",gap:2}} onClick={()=>setOpenDay(d===openDay?null:d)}>
+              <div style={{width:"100%",borderRadius:"2px 2px 0 0",height:h,background:g>0?c:"rgba(255,255,255,.07)",boxShadow:it?"0 0 5px rgba(59,130,246,.5)":"none"}}/>
+              <div style={{fontSize:7,color:"#334155"}}>{d%5===0?d:""}</div>
+            </div>;
+          })}
+        </div>
+      </div>
+      <div style={{...V.card(),padding:0}}>
+        {Array.from({length:mo.dias},(_,i)=>{
+          const d=i+1,items=mo.lancs[d]||[],dg=dayTotal(S,mi,d),db=dayBudget(S,mi,d),ds=db-dg,dp=db>0?(dg/db)*100:0;
+          const it=d===CUR_D&&mi===CUR_MI,op=openDay===d;
+          return<div key={d}>
+            <div style={{...V.dr(op),borderBottom:op?"none":"1px solid rgba(255,255,255,.06)"}} onClick={()=>setOpenDay(op?null:d)}>
+              <div style={V.dn(it)}>{d}</div>
+              <div style={{flex:1,minWidth:0}}>
+                <div style={{fontSize:13,fontWeight:600}}>{it?"📍 Hoje":`Dia ${d}`}{items.length>0&&<span style={{fontSize:10,color:"#60a5fa",marginLeft:4}}>{items.length}×</span>}</div>
+                <div style={{height:2,borderRadius:2,background:"rgba(255,255,255,.06)",marginTop:3,width:60,overflow:"hidden"}}><div style={{height:"100%",borderRadius:2,width:`${Math.min(dp,100)}%`,background:pCol(dp)}}/></div>
+              </div>
+              <div style={{textAlign:"right"}}>
+                <div style={{fontWeight:700,fontSize:13,color:dg>0?"#fdba74":"#334155"}}>{dg>0?R(dg,true):"—"}</div>
+                <div style={{fontSize:10,color:"#334155"}}>{R(db,true)}</div>
+              </div>
+              <div style={{color:"#334155",fontSize:10,transform:op?"rotate(180deg)":"none",transition:"transform .18s",flexShrink:0,marginLeft:3}}>▼</div>
+            </div>
+            {op&&<div style={{borderBottom:"1px solid rgba(255,255,255,.06)"}}>
+              <div style={{background:"rgba(0,0,0,.15)",padding:"7px 12px 0"}}>
+                {!items.length?<div style={{textAlign:"center",padding:"10px 0",color:"#334155",fontSize:12}}>Sem lançamentos</div>
+                  :items.map((l,idx)=><LI key={idx} item={l} onDel={()=>delLanc(mi,d,idx)}/>)}
+                {items.length>0&&<div style={{display:"flex",justifyContent:"space-between",padding:"6px 0 8px",fontSize:12,color:"#64748b"}}><span>Saldo do dia</span><span style={{fontWeight:700,fontSize:13,color:ds>=0?"#22c55e":"#ef4444"}}>{R(ds)} {ds>=0?"✅":"⚠️"}</span></div>}
+              </div>
+              <div style={{padding:"7px 12px 11px"}}><button style={{...V.btn(),width:"auto",padding:"7px 13px",fontSize:12}} onClick={()=>openModalDay(d,mi)}>+ Adicionar no dia {d}</button></div>
+            </div>}
+          </div>;
+        })}
+      </div>
+      <div style={{height:80}}/>
+    </div>;
+  }
+
+  // ── PAGE: CARTÕES ─────────────────────────────────────────────────────────
+  function PgCards(){
+    const card=S.cards.find(c=>c.id===selCard);
+    const proxFaturas=card?cardProxFaturas(S,card.id,6):[];
+    const usado=card?cardUsado(S,card.id):0;
+    const limite=card?.limite||1;
+    const usadoPct=Math.min((usado/limite)*100,100);
+    const diasFech=card?daysUntilClosing(card):null;
+    const fatAtual=card?cardFaturaAtual(S,card.id):0;
+
+    return<div style={{animation:"fu .2s ease"}}>
+      <div style={V.ph}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+          <div><div style={V.h1}>💳 Cartões</div><div style={V.sub}>Faturas e parcelas futuras</div></div>
+          <button style={{...V.btn(),width:"auto",padding:"7px 12px",fontSize:12}} onClick={()=>setCardModal(true)}>+ Novo</button>
+        </div>
+      </div>
+
+      {!S.cards.length
+        ?<div style={{textAlign:"center",padding:48,color:"#334155"}}>
+            <div style={{fontSize:40,marginBottom:12}}>💳</div>
+            <div style={{fontSize:15,fontWeight:700,marginBottom:6}}>Nenhum cartão cadastrado</div>
+            <div style={{fontSize:13,marginBottom:20}}>Adicione seus cartões para controlar faturas</div>
+            <button style={{...V.btn(),width:"auto",padding:"10px 24px"}} onClick={()=>setCardModal(true)}>+ Adicionar cartão</button>
+          </div>
+        :<>
+          {/* Card selector chips */}
+          <div style={{display:"flex",gap:8,padding:"10px 16px 0",overflowX:"auto",scrollbarWidth:"none"}}>
+            {S.cards.map(c=>(
+              <button key={c.id} onClick={()=>setSelCard(c.id)} style={{flexShrink:0,padding:"7px 14px",borderRadius:20,border:`2px solid ${selCard===c.id?c.cor:"rgba(255,255,255,.1)"}`,background:selCard===c.id?`${c.cor}22`:"transparent",color:selCard===c.id?"#fff":"#64748b",fontSize:12,fontWeight:700,cursor:"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",gap:6}}>
+                <span style={{width:8,height:8,borderRadius:"50%",background:c.cor,display:"inline-block",flexShrink:0}}/>
+                {c.nome}
+              </button>
+            ))}
+          </div>
+
+          {card&&<>
+            {/* Card hero */}
+            <div style={{margin:"10px 16px 0",borderRadius:18,padding:"18px",background:`linear-gradient(135deg,${card.cor}33,${card.cor}11)`,border:`1px solid ${card.cor}44`,position:"relative",overflow:"hidden"}}>
+              <div style={{position:"absolute",top:-10,right:-10,fontSize:60,opacity:.08}}>💳</div>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:14}}>
+                <div>
+                  <div style={{fontSize:11,color:"#64748b",fontWeight:700,textTransform:"uppercase",letterSpacing:1,marginBottom:4}}>{card.nome}</div>
+                  <div style={{fontWeight:800,fontSize:28,letterSpacing:"-1px",color:"#e2e8f4"}}>{R(usado,true)}</div>
+                  <div style={{fontSize:12,color:"#64748b",marginTop:4}}>comprometido de {R(limite,true)}</div>
+                </div>
+                <div style={{textAlign:"right"}}>
+                  <div style={{fontSize:10,color:"#64748b",fontWeight:700,textTransform:"uppercase"}}>Disponível</div>
+                  <div style={{fontWeight:800,fontSize:18,color:card.cor}}>{R(limite-usado,true)}</div>
+                  <div style={{fontSize:10,color:"#64748b",marginTop:2}}>Fecha dia {card.fechamento}</div>
+                </div>
+              </div>
+              <div style={{height:6,background:"rgba(255,255,255,.08)",borderRadius:6,overflow:"hidden"}}>
+                <div style={{height:"100%",borderRadius:6,width:`${usadoPct}%`,background:card.cor,transition:"width .5s"}}/>
+              </div>
+              <div style={{display:"flex",justifyContent:"space-between",marginTop:10,gap:8}}>
+                <div style={{flex:1,background:"rgba(0,0,0,.2)",borderRadius:10,padding:"9px 11px",textAlign:"center"}}>
+                  <div style={{fontSize:10,color:"#64748b",fontWeight:700}}>FATURA ATUAL</div>
+                  <div style={{fontWeight:800,fontSize:15,color:"#fdba74",marginTop:2}}>{R(fatAtual,true)}</div>
+                </div>
+                <div style={{flex:1,background:"rgba(0,0,0,.2)",borderRadius:10,padding:"9px 11px",textAlign:"center"}}>
+                  <div style={{fontSize:10,color:"#64748b",fontWeight:700}}>FECHA EM</div>
+                  <div style={{fontWeight:800,fontSize:15,color:diasFech!==null&&diasFech<=3?"#ef4444":diasFech!==null&&diasFech<=7?"#f97316":"#86efac",marginTop:2}}>{diasFech!==null?`${diasFech} dias`:"—"}</div>
+                </div>
+                <div style={{flex:1,background:"rgba(0,0,0,.2)",borderRadius:10,padding:"9px 11px",textAlign:"center"}}>
+                  <div style={{fontSize:10,color:"#64748b",fontWeight:700}}>VENCE DIA</div>
+                  <div style={{fontWeight:800,fontSize:15,color:"#93c5fd",marginTop:2}}>{card.vencimento}</div>
+                </div>
+              </div>
+            </div>
+
+            {/* Próximas faturas — timeline */}
+            <div style={V.card()}>
+              <div style={V.ct}>Linha do tempo — próximas faturas</div>
+              <div style={{display:"flex",gap:0,position:"relative"}}>
+                {/* Timeline line */}
+                <div style={{position:"absolute",top:16,left:16,right:16,height:2,background:"rgba(255,255,255,.06)",zIndex:0}}/>
+                {proxFaturas.map((f,i)=>{
+                  const isNow=f.mi===CUR_MI&&f.y===CUR_Y;
+                  const hasVal=f.valor>0;
+                  return<div key={i} style={{flex:1,display:"flex",flexDirection:"column",alignItems:"center",gap:6,position:"relative",zIndex:1}}>
+                    <div style={{width:32,height:32,borderRadius:"50%",background:isNow?card.cor:hasVal?"#1e293b":"#0d1117",border:`2px solid ${isNow?card.cor:hasVal?card.cor+"66":"rgba(255,255,255,.1)"}`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:10,fontWeight:800,color:isNow?"#fff":"#64748b"}}>
+                      {isNow?"•":f.mi+1}
+                    </div>
+                    <div style={{fontSize:9,color:isNow?"#e2e8f4":"#64748b",fontWeight:isNow?700:400,textAlign:"center"}}>{f.label.slice(0,3)}</div>
+                    <div style={{fontSize:11,fontWeight:700,color:hasVal?card.cor:"#334155",textAlign:"center"}}>{hasVal?R(f.valor,true):"—"}</div>
+                  </div>;
+                })}
+              </div>
+            </div>
+
+            {/* Impact on months */}
+            {proxFaturas.some(f=>f.valor>0)&&<div style={V.card()}>
+              <div style={V.ct}>Impacto no saldo mensal</div>
+              {proxFaturas.filter(f=>f.valor>0).map((f,i)=>{
+                const mo=S.months[f.mi];
+                const disp=mo.receita-mo.gastos_fixos-mo.meta_economia-cardImpact(S,f.mi);
+                const g=monthTotal(S,f.mi);
+                const saldo=disp-g;
+                return<div key={i} style={{display:"flex",alignItems:"center",gap:10,padding:"9px 0",borderBottom:"1px solid rgba(255,255,255,.06)"}}>
+                  <div style={{width:8,height:8,borderRadius:"50%",background:card.cor,flexShrink:0}}/>
+                  <div style={{flex:1}}>
+                    <div style={{fontSize:13,fontWeight:600}}>{f.label}</div>
+                    <div style={{fontSize:10,color:"#64748b",marginTop:1}}>Fatura: {R(f.valor)} · Saldo após: {R(saldo)}</div>
+                  </div>
+                  <div style={{fontWeight:700,fontSize:13,color:saldo>=0?"#22c55e":"#ef4444",flexShrink:0}}>{R(saldo,true)}</div>
+                </div>;
+              })}
+            </div>}
+
+            {/* Lancamentos do cartão */}
+            <div style={{...V.card(),padding:0}}>
+              <div style={{padding:"13px 16px 9px",display:"flex",alignItems:"center",justifyContent:"space-between"}}>
+                <div style={V.ct}>Lançamentos</div>
+                <div style={{display:"flex",gap:6}}>
+                  <button style={{...V.btn(),width:"auto",padding:"7px 12px",fontSize:12}} onClick={()=>setLancModal(true)}>+ Adicionar</button>
+                  <button style={{...V.btn("rgba(239,68,68,.15)",false),...V.bsm,color:"#fca5a5"}} onClick={()=>{if(confirm(`Remover cartão ${card.nome}?`))delCard(card.id);}}>🗑️</button>
+                </div>
+              </div>
+              {!(card.lancs||[]).length
+                ?<div style={{textAlign:"center",padding:20,color:"#334155",fontSize:12}}>Nenhum lançamento ainda</div>
+                :(card.lancs||[]).map(l=>{
+                    const totalParcelas=l.parcelas>1?` (${l.parcelas}×${R(l.valor/l.parcelas,true)})`:"";
+                    return<div key={l.id} style={{...V.li,margin:"0 12px 6px",flexWrap:"wrap",gap:8}}>
+                      <span style={{fontSize:15,flexShrink:0}}>{l.cat.split(" ")[0]}</span>
+                      <div style={{flex:1,minWidth:120}}>
+                        <div style={{fontSize:13,fontWeight:600}}>{l.desc}</div>
+                        <div style={{fontSize:10,color:"#334155",marginTop:1}}>
+                          {MN[l.mes_inicio]} {l.ano_inicio!==CUR_Y?l.ano_inicio:""} · {l.cat}{totalParcelas}
+                        </div>
+                      </div>
+                      <div style={{textAlign:"right",flexShrink:0}}>
+                        <div style={{fontWeight:700,fontSize:13,color:"#fdba74"}}>{R(l.valor)}</div>
+                        {l.parcelas>1&&<div style={{fontSize:10,color:"#a78bfa"}}>parcelas até {MN[(l.mes_inicio+l.parcelas-1)%12]}</div>}
+                      </div>
+                      <button onClick={()=>delCardLanc(card.id,l.id)} style={{background:"rgba(239,68,68,.12)",border:"none",color:"#fca5a5",borderRadius:6,padding:"3px 7px",cursor:"pointer",fontSize:11,fontFamily:"inherit"}}>✕</button>
+                    </div>;
+                  })
+              }
+              <div style={{height:8}}/>
+            </div>
+          </>}
+        </>
+      }
+      <div style={{height:80}}/>
+    </div>;
+  }
+
+  // ── PAGE: PAINEL ──────────────────────────────────────────────────────────
+  function PgPainel(){
+    const tR=S.months.reduce((s,m)=>s+m.receita,0);
+    const tF=S.months.reduce((s,m)=>s+m.gastos_fixos,0);
+    const tG=S.months.reduce((s,_,i)=>s+monthTotal(S,i),0);
+    const tC=S.months.reduce((s,_,i)=>s+cardImpact(S,i),0);
+    const tS=tR-tF-tG-tC;
+    const byCat={};
+    S.months.forEach((_,mi)=>Object.values(S.months[mi].lancs).forEach(arr=>arr.forEach(l=>{byCat[l.c]=(byCat[l.c]||0)+Number(l.v||0);})));
+    return<div style={{animation:"fu .2s ease"}}>
+      <div style={V.ph}><div style={V.h1}>🗂️ Painel</div><div style={V.sub}>{CUR_Y} · Visão anual</div></div>
+      <div style={V.sg}>
+        <Stat lb="Receita" vl={R(tR,true)} ht="total anual" c="#60a5fa"/>
+        <Stat lb="Gasto" vl={R(tG,true)} ht="variáveis" c="#f97316"/>
+        <Stat lb="Cartões" vl={R(tC,true)} ht="faturas" c="#a78bfa"/>
+        <Stat lb="Saldo" vl={R(tS,true)} ht="estimado" c={tS>=0?"#22c55e":"#ef4444"}/>
+      </div>
+      {Object.keys(byCat).length>0&&<div style={V.card()}>
+        <div style={V.ct}>Por categoria</div>
+        {Object.entries(byCat).sort((a,b)=>b[1]-a[1]).map(([cat,val])=>{
+          const pct=tG>0?(val/tG)*100:0;
+          return<div key={cat} style={{marginBottom:9}}>
+            <div style={{display:"flex",justifyContent:"space-between",fontSize:12,marginBottom:3}}>
+              <span>{cat}</span><span style={{fontWeight:700,color:"#fdba74"}}>{R(val,true)} <span style={{color:"#334155",fontWeight:400}}>({pct.toFixed(0)}%)</span></span>
+            </div>
+            <div style={V.pw(0)}><div style={V.pf(pct,"#3b82f6")}/></div>
+          </div>;
+        })}
+      </div>}
+      {S.cards.length>0&&<div style={V.card()}>
+        <div style={V.ct}>Cartões — comprometido total</div>
+        {S.cards.map(c=>{
+          const u=cardUsado(S,c.id),l=c.limite,p=l>0?(u/l)*100:0;
+          return<div key={c.id} style={{marginBottom:10}}>
+            <div style={{display:"flex",justifyContent:"space-between",fontSize:12,marginBottom:3}}>
+              <span style={{display:"flex",alignItems:"center",gap:6}}><span style={{width:7,height:7,borderRadius:"50%",background:c.cor,display:"inline-block"}}/>  {c.nome}</span>
+              <span style={{fontWeight:700,color:"#a78bfa"}}>{R(u,true)} <span style={{color:"#334155",fontWeight:400}}>/ {R(l,true)}</span></span>
+            </div>
+            <div style={V.pw(0)}><div style={V.pf(p,c.cor)}/></div>
+          </div>;
+        })}
+      </div>}
+      <div style={{...V.card(),padding:0,marginTop:10}}>
+        <div style={{padding:"13px 16px 6px"}}><div style={V.ct}>Todos os meses</div></div>
+        {S.months.map((mo,i)=>{
+          const ci=cardImpact(S,i),disp=mo.receita-mo.gastos_fixos-mo.meta_economia-ci,g=monthTotal(S,i),s=disp-g,p=disp>0?(g/disp)*100:0;
+          const ic=i===CUR_MI;
+          return<div key={i} onClick={()=>{setSelMes(i);setOpenDay(null);setPage("mes");}} style={{display:"grid",gridTemplateColumns:"82px 1fr 76px",gap:8,alignItems:"center",padding:"10px 16px",borderBottom:"1px solid rgba(255,255,255,.06)",cursor:"pointer"}}>
+            <div><div style={{fontSize:13,fontWeight:700,color:ic?"#60a5fa":"#e2e8f4"}}>{ic?"📍 ":""}{mo.name}</div><div style={{fontSize:10,color:"#334155"}}>{R(mo.receita,true)}</div></div>
+            <div><div style={{height:4,background:"rgba(255,255,255,.06)",borderRadius:4,overflow:"hidden",marginBottom:2}}><div style={{height:"100%",borderRadius:4,width:`${Math.min(p,100)}%`,background:pCol(p)}}/></div><div style={{fontSize:9,color:"#334155"}}>{g>0?R(g,true)+" gasto":"—"}{ci>0?<span style={{color:"#a78bfa"}}> +{R(ci,true)} cart.</span>:""}</div></div>
+            <div style={{textAlign:"right"}}><div style={{fontWeight:700,fontSize:13,color:s>=0?"#22c55e":"#ef4444"}}>{g>0?R(s,true):"—"}</div><div style={{fontSize:10,color:"#334155"}}>{p>0?p.toFixed(0)+"%":""}</div></div>
+          </div>;
+        })}
+      </div>
+      <div style={{height:20}}/>
+    </div>;
+  }
+
+  // ── PAGE: CONFIG ──────────────────────────────────────────────────────────
+  function PgConfig(){
+    const tabs=["meses","recorrentes","lembretes","importar"];
+    const labels=["📅 Meses","🔁 Recorrentes","⏰ Lembretes","📁 Importar"];
+    return<div style={{animation:"fu .2s ease"}}>
+      <div style={V.ph}><div style={V.h1}>⚙️ Config</div></div>
+      <div style={{display:"flex",gap:5,padding:"10px 16px 0",overflowX:"auto",scrollbarWidth:"none"}}>
+        {tabs.map((t,i)=><button key={t} onClick={()=>setActiveTab(t)} style={{flexShrink:0,padding:"6px 12px",borderRadius:8,border:"none",background:activeTab===t?"#3b82f6":"rgba(255,255,255,.06)",color:activeTab===t?"#fff":"#64748b",fontSize:11,fontWeight:700,cursor:"pointer",fontFamily:"inherit",whiteSpace:"nowrap"}}>{labels[i]}</button>)}
+      </div>
+      {activeTab==="meses"&&<>
+        <MChips sel={selCfg} onSel={setSelCfg} showHas={false}/>
+        <div style={{margin:"10px 16px 0"}}>
+          {[{k:"receita",lb:"💰 Receita",sub:"Salário + renda extra"},{k:"gastos_fixos",lb:"🔒 Fixos",sub:"Aluguel, contas"},{k:"dias",lb:"📅 Dias",sub:"Padrão auto"},{k:"meta_economia",lb:"🎯 Meta",sub:"Guardar por mês"}].map(({k,lb,sub})=>(
+            <div key={k} style={V.cr}><div><div style={{fontSize:13,fontWeight:600}}>{lb}</div><div style={{fontSize:10,color:"#334155",marginTop:1}}>{sub}</div></div>
+              <input style={{...V.ci,width:100}} type="number" inputMode="numeric" key={`${selCfg}-${k}`} defaultValue={S.months[selCfg][k]} onChange={e=>updateCfg(k,e.target.value)}/>
+            </div>
+          ))}
+          <div style={V.cr}><div><div style={{fontSize:13,fontWeight:600}}>⚠️ Alerta diário</div><div style={{fontSize:10,color:"#334155",marginTop:1}}>% do orçamento</div></div>
+            <div style={{display:"flex",alignItems:"center",gap:5}}><input style={{...V.ci,width:60}} type="number" defaultValue={S.alertPct||85} onChange={e=>updateCfg("alertPct",e.target.value)}/><span style={{color:"#64748b",fontWeight:700}}>%</span></div>
+          </div>
+          <div style={V.cr}><div><div style={{fontSize:13,fontWeight:600}}>💳 Alerta fatura</div><div style={{fontSize:10,color:"#334155",marginTop:1}}>Dias antes do fechamento</div></div>
+            <div style={{display:"flex",alignItems:"center",gap:5}}><input style={{...V.ci,width:60}} type="number" defaultValue={S.alertFatura||3} onChange={e=>updateCfg("alertFatura",e.target.value)}/><span style={{color:"#64748b",fontWeight:700}}>dias</span></div>
+          </div>
+        </div>
+      </>}
+      {activeTab==="recorrentes"&&<div style={{margin:"10px 16px 0"}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10}}>
+          <div style={{fontSize:10,color:"#334155",fontWeight:700,textTransform:"uppercase",letterSpacing:1}}>Recorrentes</div>
+          <button style={{...V.btn(),width:"auto",padding:"7px 12px",fontSize:12}} onClick={()=>setRecModal(true)}>+ Novo</button>
+        </div>
+        {!S.recorrentes.length?<div style={{textAlign:"center",padding:28,color:"#334155",fontSize:12}}><div style={{fontSize:26,marginBottom:6}}>🔁</div>Nenhum recorrente</div>
+          :S.recorrentes.map(r=>(
+            <div key={r.id} style={{...V.cr,opacity:r.ativo?1:.5,flexWrap:"wrap",gap:7}}>
+              <div style={{flex:1,minWidth:0}}><div style={{fontSize:13,fontWeight:700}}>{r.cat.split(" ")[0]} {r.nome}</div><div style={{fontSize:10,color:"#334155",marginTop:1}}>{r.freq} · Dia {r.dia} · {R(r.valor)}</div></div>
+              <div style={{display:"flex",gap:5}}>
+                <button onClick={()=>applyRec(r)} style={{background:"rgba(34,197,94,.15)",border:"none",color:"#86efac",borderRadius:7,padding:"5px 9px",cursor:"pointer",fontFamily:"inherit",fontSize:12,fontWeight:700}}>✓</button>
+                <button onClick={()=>toggleRec(r.id)} style={{background:"rgba(255,255,255,.07)",border:"none",color:"#94a3b8",borderRadius:7,padding:"5px 9px",cursor:"pointer",fontFamily:"inherit",fontSize:11}}>{r.ativo?"Pausar":"Ativar"}</button>
+                <button onClick={()=>delRec(r.id)} style={{background:"rgba(239,68,68,.12)",border:"none",color:"#fca5a5",borderRadius:7,padding:"5px 9px",cursor:"pointer",fontFamily:"inherit",fontSize:11}}>✕</button>
+              </div>
+            </div>
+          ))}
+      </div>}
+      {activeTab==="lembretes"&&<div style={{margin:"10px 16px 0"}}>
+        <div style={V.cr}><div><div style={{fontSize:13,fontWeight:600}}>⏰ Lembrete diário</div><div style={{fontSize:10,color:"#334155",marginTop:1}}>Avisa para lançar gastos</div></div>
+          <div onClick={()=>updateCfg("reminder_ativo",!S.reminder?.ativo)} style={{width:40,height:23,borderRadius:12,background:S.reminder?.ativo?"#3b82f6":"rgba(255,255,255,.1)",cursor:"pointer",position:"relative",transition:"background .2s",flexShrink:0}}>
+            <div style={{width:17,height:17,borderRadius:"50%",background:"#fff",position:"absolute",top:3,left:S.reminder?.ativo?20:3,transition:"left .2s"}}/>
+          </div>
+        </div>
+        {S.reminder?.ativo&&<div style={V.cr}><div><div style={{fontSize:13,fontWeight:600}}>🕐 Horário</div></div>
+          <input type="time" style={{...V.ci,width:100}} value={S.reminder?.hora||"20:00"} onChange={e=>updateCfg("reminder_hora",e.target.value)}/></div>}
+        <div style={{...V.al("i"),marginTop:10}}>💡 Aviso aparece enquanto o app estiver aberto.</div>
+      </div>}
+      {activeTab==="importar"&&<div style={{margin:"10px 16px 0"}}>
+        <div style={V.al("i")}>💡 Importa extratos CSV do Nubank, Itaú, Bradesco, C6 e outros.</div>
+        <div style={{marginTop:10,marginBottom:10}}>
+          <div style={V.fl}>Mês de destino</div>
+          <select style={V.fs} value={csvMi} onChange={e=>setCsvMi(Number(e.target.value))}>{MN.map((n,i)=><option key={i}value={i}>{n}</option>)}</select>
+        </div>
+        <input ref={fileRef} type="file" accept=".csv,.txt" style={{display:"none"}} onChange={handleCSV}/>
+        <button style={V.btn("#3b82f6")} onClick={()=>fileRef.current?.click()}>📁 Selecionar CSV</button>
+        {csvPreview.length>0&&<>
+          <div style={{marginTop:10,fontSize:12,color:"#64748b",marginBottom:7}}>{csvPreview.length} lançamentos encontrados:</div>
+          <div style={{maxHeight:160,overflowY:"auto",marginBottom:10}}>
+            {csvPreview.slice(0,8).map((r,i)=>(
+              <div key={i} style={{fontSize:11,padding:"6px 10px",background:"rgba(255,255,255,.04)",borderRadius:7,marginBottom:3,display:"flex",justifyContent:"space-between",gap:7}}>
+                <span style={{overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{r.d}</span>
+                <span style={{color:"#fdba74",fontWeight:700,flexShrink:0}}>{R(r.v,true)} · D{r.day}</span>
+              </div>
+            ))}
+            {csvPreview.length>8&&<div style={{fontSize:11,color:"#334155",textAlign:"center",padding:6}}>+{csvPreview.length-8} mais</div>}
+          </div>
+          <button style={V.btn("#22c55e")} onClick={importCSV}>✅ Importar {csvPreview.length} em {MN[csvMi]}</button>
+        </>}
+      </div>}
+      <div style={{height:20}}/>
+    </div>;
+  }
+
+  // ── Modals ────────────────────────────────────────────────────────────────
+  function ModalAdd(){
+    if(!modal) return null;
+    const mo=S.months[modal.mi];
+    return<div style={V.mov} onClick={e=>{if(e.target===e.currentTarget)setModal(null);}}>
+      <div style={V.mbox}>
+        <div style={V.mh}/>
+        <div style={{fontWeight:800,fontSize:17,marginBottom:14}}>+ Gasto — {mo.name} Dia {formDay}</div>
+        <div style={{marginBottom:10}}><div style={V.fl}>Descrição</div><input style={V.fi} placeholder="Ex: Almoço, Uber..." autoComplete="off" value={form.d} onChange={e=>setForm(f=>({...f,d:e.target.value}))} onKeyDown={e=>e.key==="Enter"&&addLanc()}/></div>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:9,marginBottom:10}}>
+          <div><div style={V.fl}>Valor (R$)</div><input style={V.fi} type="number" inputMode="decimal" step="0.01" placeholder="0,00" value={form.v} onChange={e=>setForm(f=>({...f,v:e.target.value}))} onKeyDown={e=>e.key==="Enter"&&addLanc()}/></div>
+          <div><div style={V.fl}>Tipo</div><select style={V.fs} value={form.t} onChange={e=>setForm(f=>({...f,t:e.target.value}))}><option>Variável</option><option>Fixo</option><option>Misto</option></select></div>
+        </div>
+        <div style={{marginBottom:10}}><div style={V.fl}>Categoria</div><select style={V.fs} value={form.c} onChange={e=>setForm(f=>({...f,c:e.target.value}))}>{CATS.map(c=><option key={c}>{c}</option>)}</select></div>
+        <div style={{marginBottom:14}}><div style={V.fl}>Dia</div>
+          <select style={V.fs} value={formDay} onChange={e=>setFormDay(Number(e.target.value))}>
+            {Array.from({length:mo.dias},(_,i)=>{const x=i+1,t=x===CUR_D&&modal.mi===CUR_MI;return<option key={x}value={x}>Dia {x}{t?" (Hoje)":""}</option>;})}
+          </select>
+        </div>
+        <button style={V.btn()} onClick={addLanc}>Adicionar Gasto</button>
+      </div>
+    </div>;
+  }
+
+  function ModalCard(){
+    if(!cardModal) return null;
+    return<div style={V.mov} onClick={e=>{if(e.target===e.currentTarget)setCardModal(false);}}>
+      <div style={V.mbox}>
+        <div style={V.mh}/>
+        <div style={{fontWeight:800,fontSize:17,marginBottom:14}}>💳 Novo Cartão</div>
+        <div style={{marginBottom:10}}><div style={V.fl}>Nome do cartão</div><input style={V.fi} placeholder="Ex: Nubank, Itaú Visa..." value={cardForm.nome} onChange={e=>setCardForm(f=>({...f,nome:e.target.value}))}/></div>
+        <div style={{marginBottom:10}}><div style={V.fl}>Limite (R$)</div><input style={V.fi} type="number" inputMode="numeric" placeholder="5000" value={cardForm.limite} onChange={e=>setCardForm(f=>({...f,limite:e.target.value}))}/></div>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:9,marginBottom:10}}>
+          <div><div style={V.fl}>Dia fechamento</div><input style={V.fi} type="number" min="1" max="31" inputMode="numeric" placeholder="20" value={cardForm.fechamento} onChange={e=>setCardForm(f=>({...f,fechamento:e.target.value}))}/></div>
+          <div><div style={V.fl}>Dia vencimento</div><input style={V.fi} type="number" min="1" max="31" inputMode="numeric" placeholder="27" value={cardForm.vencimento} onChange={e=>setCardForm(f=>({...f,vencimento:e.target.value}))}/></div>
+        </div>
+        <div style={{marginBottom:14}}>
+          <div style={V.fl}>Cor</div>
+          <div style={{display:"flex",gap:10,paddingTop:4}}>
+            {CARD_COLORS.map(c=>(
+              <div key={c} onClick={()=>setCardForm(f=>({...f,cor:c}))} style={{width:28,height:28,borderRadius:"50%",background:c,cursor:"pointer",border:`3px solid ${cardForm.cor===c?"#fff":"transparent"}`,transition:"border .15s"}}/>
+            ))}
+          </div>
+        </div>
+        <button style={V.btn(cardForm.cor||"#3b82f6")} onClick={saveCard}>Salvar Cartão</button>
+      </div>
+    </div>;
+  }
+
+  function ModalLanc(){
+    if(!lancModal) return null;
+    const card=S.cards.find(c=>c.id===selCard);
+    if(!card) return null;
+    return<div style={V.mov} onClick={e=>{if(e.target===e.currentTarget)setLancModal(false);}}>
+      <div style={V.mbox}>
+        <div style={V.mh}/>
+        <div style={{fontWeight:800,fontSize:17,marginBottom:4}}>+ Lançamento — {card.nome}</div>
+        <div style={{fontSize:12,color:"#64748b",marginBottom:14}}>Parcelado distribui automaticamente nos meses</div>
+        <div style={{marginBottom:10}}><div style={V.fl}>Descrição</div><input style={V.fi} placeholder="Ex: TV 55', Passagem, iPhone..." value={lancForm.desc} onChange={e=>setLancForm(f=>({...f,desc:e.target.value}))}/></div>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:9,marginBottom:10}}>
+          <div><div style={V.fl}>Valor total (R$)</div><input style={V.fi} type="number" inputMode="decimal" step="0.01" placeholder="0,00" value={lancForm.valor} onChange={e=>setLancForm(f=>({...f,valor:e.target.value}))}/></div>
+          <div><div style={V.fl}>Parcelas</div><input style={V.fi} type="number" min="1" max="48" inputMode="numeric" value={lancForm.parcelas} onChange={e=>setLancForm(f=>({...f,parcelas:e.target.value}))}/></div>
+        </div>
+        {Number(lancForm.parcelas)>1&&<div style={{...V.al("i"),marginBottom:10}}>
+          {Number(lancForm.parcelas)}× de {R((Number(lancForm.valor)||0)/Number(lancForm.parcelas))} — até {MN[(Number(lancForm.mes_inicio)+Number(lancForm.parcelas)-1)%12]}
+        </div>}
+        <div style={{marginBottom:10}}><div style={V.fl}>Categoria</div><select style={V.fs} value={lancForm.cat} onChange={e=>setLancForm(f=>({...f,cat:e.target.value}))}>{CATS.map(c=><option key={c}>{c}</option>)}</select></div>
+        <div style={{marginBottom:14}}>
+          <div style={V.fl}>Mês da 1ª parcela</div>
+          <select style={V.fs} value={lancForm.mes_inicio} onChange={e=>setLancForm(f=>({...f,mes_inicio:Number(e.target.value)}))}>
+            {MN.map((n,i)=><option key={i}value={i}>{n} {CUR_Y}</option>)}
+            {MN.map((n,i)=><option key={i+12}value={i+12}>{n} {CUR_Y+1}</option>)}
+          </select>
+        </div>
+        <button style={V.btn(card.cor||"#3b82f6")} onClick={addCardLanc}>Adicionar Lançamento</button>
+      </div>
+    </div>;
+  }
+
+  function ModalRec(){
+    if(!recModal) return null;
+    return<div style={V.mov} onClick={e=>{if(e.target===e.currentTarget)setRecModal(false);}}>
+      <div style={V.mbox}>
+        <div style={V.mh}/>
+        <div style={{fontWeight:800,fontSize:17,marginBottom:14}}>🔁 Novo Recorrente</div>
+        <div style={{marginBottom:10}}><div style={V.fl}>Nome</div><input style={V.fi} placeholder="Netflix, Academia..." value={recForm.nome} onChange={e=>setRecForm(f=>({...f,nome:e.target.value}))}/></div>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:9,marginBottom:10}}>
+          <div><div style={V.fl}>Valor (R$)</div><input style={V.fi} type="number" inputMode="decimal" value={recForm.valor} onChange={e=>setRecForm(f=>({...f,valor:e.target.value}))}/></div>
+          <div><div style={V.fl}>Frequência</div><select style={V.fs} value={recForm.freq} onChange={e=>setRecForm(f=>({...f,freq:e.target.value}))}>{["Mensal","Semanal","Quinzenal","Anual"].map(f=><option key={f}>{f}</option>)}</select></div>
+        </div>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:9,marginBottom:14}}>
+          <div><div style={V.fl}>Categoria</div><select style={V.fs} value={recForm.cat} onChange={e=>setRecForm(f=>({...f,cat:e.target.value}))}>{CATS.map(c=><option key={c}>{c}</option>)}</select></div>
+          <div><div style={V.fl}>Dia do mês</div><input style={V.fi} type="number" min="1" max="31" inputMode="numeric" value={recForm.dia} onChange={e=>setRecForm(f=>({...f,dia:Number(e.target.value)}))}/></div>
+        </div>
+        <button style={V.btn()} onClick={saveRec}>Salvar Recorrente</button>
+      </div>
+    </div>;
+  }
+
+  function ModalWeek(){
+    if(!weekModal) return null;
+    const {mi,week}=weekModal,ws3=weekSummary(mi,week),mo=S.months[mi];
+    const ci=cardImpact(S,mi);
+    const wb=(mo.receita-mo.gastos_fixos-mo.meta_economia-ci)/mo.dias*7;
+    const wp=wb>0?(ws3.total/wb)*100:0;
+    return<div style={V.mov} onClick={e=>{if(e.target===e.currentTarget)setWeekModal(null);}}>
+      <div style={V.mbox}>
+        <div style={V.mh}/>
+        <div style={{fontWeight:800,fontSize:17,marginBottom:3}}>Semana {week} — {MN[mi]}</div>
+        <div style={{fontSize:12,color:"#64748b",marginBottom:14}}>Dias {ws3.start} a {ws3.end}</div>
+        <div style={{display:"flex",justifyContent:"space-between",marginBottom:10}}>
+          <div><div style={{fontSize:10,color:"#334155"}}>Total gasto</div><div style={{fontWeight:800,fontSize:22,color:wp>100?"#ef4444":wp>85?"#f97316":"#fdba74"}}>{R(ws3.total)}</div></div>
+          <div style={{textAlign:"right"}}><div style={{fontSize:10,color:"#334155"}}>Orçamento semanal</div><div style={{fontWeight:700,fontSize:15,color:"#64748b"}}>{R(wb)}</div></div>
+        </div>
+        <PBar pct={wp}/>
+        <div style={{marginTop:14}}>
+          <div style={V.ct}>Por categoria</div>
+          {!Object.keys(ws3.bycat).length?<div style={{textAlign:"center",padding:16,color:"#334155",fontSize:12}}>Sem gastos</div>
+            :Object.entries(ws3.bycat).sort((a,b)=>b[1]-a[1]).map(([cat,val])=>(
+              <div key={cat} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"8px 0",borderBottom:"1px solid rgba(255,255,255,.06)"}}>
+                <span style={{fontSize:13}}>{cat}</span>
+                <span style={{fontWeight:700,color:"#fdba74"}}>{R(val)} <span style={{fontSize:10,color:"#334155"}}>({ws3.total>0?((val/ws3.total)*100).toFixed(0):0}%)</span></span>
+              </div>
+            ))}
+        </div>
+        <button style={{...V.btn("rgba(255,255,255,.07)"),marginTop:14,color:"#94a3b8"}} onClick={()=>setWeekModal(null)}>Fechar</button>
+      </div>
+    </div>;
+  }
+
+  function Toast(){
+    if(!toast) return null;
+    return<div style={{position:"fixed",bottom:"calc(70px)",left:"50%",transform:"translateX(-50%)",background:"#1e293b",border:"1px solid rgba(255,255,255,.12)",borderRadius:12,padding:"9px 16px",fontSize:12,fontWeight:600,color:"#e2e8f4",zIndex:500,whiteSpace:"nowrap",animation:"toast_in .25s ease",boxShadow:"0 6px 28px rgba(0,0,0,.5)"}}>{toast}</div>;
+  }
+
+  const nav=[["hoje","📅","Hoje"],["mes","📊","Mês"],["cards","💳","Cartões"],["painel","🗂️","Painel"],["config","⚙️","Config"]];
+  const fabMi2=page==="mes"?selMes:CUR_MI;
+  const fabDay3=page==="mes"?(openDay||CUR_D):CUR_D;
+  const showFab=page==="hoje"||page==="mes";
+
+  return<>
+    <style>{css}</style>
+    <div style={V.wrap}>
+      <div style={V.scroll}>
+        {page==="hoje"   &&<PgHoje/>}
+        {page==="mes"    &&<PgMes/>}
+        {page==="cards"  &&<PgCards/>}
+        {page==="painel" &&<PgPainel/>}
+        {page==="config" &&<PgConfig/>}
+      </div>
+      {showFab&&<button onClick={()=>openModalDay(fabDay3,fabMi2)} style={{position:"fixed",right:16,bottom:"calc(58px + 12px)",width:48,height:48,borderRadius:"50%",background:"#3b82f6",border:"none",color:"#fff",fontSize:22,cursor:"pointer",zIndex:200,display:"flex",alignItems:"center",justifyContent:"center",boxShadow:"0 4px 18px rgba(59,130,246,.4)",fontFamily:"inherit"}}>＋</button>}
+      <div style={V.bnav}>
+        {nav.map(([p,ic,lb])=>(
+          <button key={p} style={V.nb(page===p)} onClick={()=>setPage(p)}>
+            {page===p&&<div style={V.nbDot}/>}
+            <span style={{fontSize:18}}>{ic}</span>{lb}
+          </button>
+        ))}
+      </div>
+    </div>
+    <ModalAdd/><ModalCard/><ModalLanc/><ModalRec/><ModalWeek/><Toast/>
+  </>;
+}
+
+const root = ReactDOM.createRoot(document.getElementById('root'));
+root.render(React.createElement(App));
+</script>
+</body>
+</html>
